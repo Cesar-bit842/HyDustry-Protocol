@@ -1,0 +1,22 @@
+{
+    "Group": "Hytale.Modification",
+    "Name": "HyDustryProtocol",
+    "Version": "0.0.1",
+    "Description": "A Hytale mod created with Hytale Devtools.",
+    "Authors": [
+        {
+            "Name": "Hytale Modding Community"
+        }
+    ],
+    "Website": "hytalemodding.dev",
+    "ServerVersion": "*",
+    "Dependencies": {
+        
+    },
+    "OptionalDependencies": {
+        
+    },
+    "DisabledByDefault": false,
+    "Main": "Hytale.Modification.hydustryprotocol.HyDustryProtocol",
+    "IncludesAssetPack": true
+}
