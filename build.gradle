@@ -1,6 +1,7 @@
 plugins {
     id 'java'
     id 'org.jetbrains.gradle.plugin.idea-ext' version '1.3'
+    id 'com.gradleup.shadow' version '9.3.1'
 }
 
 ext {
@@ -42,8 +43,44 @@ javadoc {
 // Adds the Hytale server as a build dependency, allowing you to reference and
 // compile against their code. This requires you to have Hytale installed using
 // the official launcher for now.
+configurations {
+    embeddedLibs
+    implementation.extendsFrom(embeddedLibs)
+}
+
 dependencies {
     implementation(files(serverJarPath))
+    embeddedLibs 'com.google.code.gson:gson:2.13.2'
+    embeddedLibs('org.cloudburstmc.protocol:bedrock-connection:3.0.0.Beta15-20261214.154523-9') {
+        exclude group: 'io.netty'
+    }
+    embeddedLibs('org.cloudburstmc.netty:netty-transport-nethernet:2.0.0.CR6-20261211.185005-30') {
+        exclude group: 'io.netty'
+    }
+    embeddedLibs 'dev.opencollab:libdatachannel-java-arch-detect:0.24.6.0-20261211.180842-17'
+    embeddedLibs 'org.bouncycastle:bcpkix-jdk18on:1.85'
+    embeddedLibs 'org.bouncycastle:bcprov-jdk18on:1.85.2'
+}
+
+repositories {
+    mavenCentral()
+    maven { url = uri('https://repo.opencollab.dev/maven-releases/') }
+    maven { url = uri('https://repo.opencollab.dev/maven-snapshots/') }
+}
+
+tasks.named('jar') {
+    enabled = false
+    archiveClassifier = 'plain'
+}
+
+tasks.named('shadowJar') {
+    archiveClassifier = ''
+    configurations = [project.configurations.embeddedLibs]
+    mergeServiceFiles()
+}
+
+tasks.named('build') {
+    dependsOn tasks.named('shadowJar')
 }
 
 // Create the working directory to run the server if it does not already exist.
@@ -71,6 +108,12 @@ tasks.register('updatePluginManifest') {
 // Makes sure the plugin manifest is up to date.
 tasks.named('processResources') {
     dependsOn 'updatePluginManifest'
+    from('LICENSE-GEYSERMC') {
+        into 'META-INF/licenses'
+    }
+    from('src/main/java/Hytale/Modification/hydustryprotocol/Assets+/Cube.geo.json') {
+        into 'bedrock'
+    }
 }
 
 // Creates a run configuration in IDEA that will run the Hytale server with
