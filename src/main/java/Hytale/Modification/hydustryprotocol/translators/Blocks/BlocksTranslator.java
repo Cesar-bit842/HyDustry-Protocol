@@ -68,7 +68,7 @@ public final class BlocksTranslator {
                 throw new IOException("The Hytale Items resource pack is missing: " + resourcePackDirectory);
             }
 
-            List<BlockMapping> mappings = collectMappings(resourcePackDirectory);
+            List<BlockMapping> mappings = collectMappings(resourcePackDirectory, logger);
             if (mappings.isEmpty()) {
                 throw new IOException("No Hytale block types had both a translated model and texture");
             }
@@ -117,7 +117,8 @@ public final class BlocksTranslator {
         }
     }
 
-    private static List<BlockMapping> collectMappings(Path resourcePackDirectory) throws IOException {
+    private static List<BlockMapping> collectMappings(
+            Path resourcePackDirectory, HytaleLogger logger) throws IOException {
         Path modelMapPath = resourcePackDirectory.resolve("hydustry_model_map.dat");
         Path terrainAtlasPath = resourcePackDirectory.resolve(Path.of("textures", "terrain_texture.json"));
         if (!Files.isRegularFile(modelMapPath) || !Files.isRegularFile(terrainAtlasPath)) {
@@ -161,6 +162,15 @@ public final class BlocksTranslator {
             }
         }
 
+        Map<String, JsonObject> itemsById = loadItemJsons(resourcePackDirectory);
+        if (itemsById.isEmpty()) {
+            logger.atWarning().log("No item JSONs loaded from "
+                    + serverAssetsDirectory(resourcePackDirectory)
+                    + "; Parent inheritance for rotation/hitbox is OFF");
+        } else {
+            logger.atInfo().log("Loaded " + itemsById.size()
+                    + " item JSON(s) for Parent inheritance");
+        }
         var assetMap = BlockType.getAssetMap();
         if (assetMap.getAssetCount() == 0) {
             throw new IOException("Hytale's BlockType asset registry is empty during block-pack generation");
@@ -230,32 +240,26 @@ public final class BlocksTranslator {
                     geometry,
                     Map.copyOf(materials),
                     0,
-                    !generatedRotations.isEmpty()
+                    isRotatable(blockType)
+                            && !geometry.equals("minecraft:geometry.full_block"),
+                    geometry.equals("minecraft:geometry.full_block")
+                            ? java.util.List.of(0)
+                            : rotationSet(blockType, resolvedBlockTypeJson(blockType.getId(), itemsById)),
+                    hitboxBoxes(blockType, resourcePackDirectory,
+                            resolvedBlockTypeJson(blockType.getId(), itemsById), "HitboxType"),
+                    hitboxBoxes(blockType, resourcePackDirectory,
+                            resolvedBlockTypeJson(blockType.getId(), itemsById), "InteractionHitboxType")
             );
             BlockMapping previous = uniqueIds.putIfAbsent(identifier, mapping);
             if (previous != null) {
                 throw new IOException("Multiple Hytale block types normalize to the same Bedrock ID: " + identifier);
             }
             result.add(mapping);
-            // Only register variants whose pre-rotated geometry exists in
-            // the resource pack. The BlockType API and the item JSON can
-            // disagree on rotatability; a registered variant without its
-            // geometry renders solid but invisible (geometry defaults to
-            // minecraft:empty), while a missing variant falls back to the
-            // unrotated block in BedrockBlockRegistry.
-            if (!generatedRotations.isEmpty()) {
-                for (int rotation : generatedRotations) {
-                    result.add(new BlockMapping(
-                            hytaleBlockId,
-                            blockType.getId(),
-                            identifier + "_r" + rotation,
-                            geometry + "_r" + rotation,
-                            Map.copyOf(materials),
-                            rotation,
-                            false
-                    ));
-                }
-            }
+            // One definition per block: rotation is a state whose
+            // permutation carries the exact transformation (subshape
+            // rotation), instead of a separate _rN block per rotation.
+            // 38k variant definitions overflowed the client's 4,500
+            // voxel shape registry; one shape per block stays under it.
         }
         result.sort(Comparator.comparing(BlockMapping::identifier));
         return List.copyOf(result);
@@ -270,6 +274,15 @@ public final class BlocksTranslator {
                 if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isNumber()) {
                     rotations.add(element.getAsInt());
                 }
+            }
+            // Trust the map only where the geometry file is really on
+            // disk: a rotations entry without its _rN file registers a
+            // block whose geometry reference the client cannot resolve.
+            if (geometry != null && geometry.startsWith("geometry.")) {
+                Path blockModels = resourcePackDirectory.resolve(Path.of("models", "blocks"));
+                String baseName = geometry.substring("geometry.".length());
+                rotations.removeIf(rotation -> !Files.isRegularFile(
+                        blockModels.resolve(baseName + "_r" + rotation + ".geo.json")));
             }
             return rotations;
         }
@@ -477,7 +490,12 @@ public final class BlocksTranslator {
         definition.add("description", description);
 
         JsonObject components = new JsonObject();
-        components.addProperty("minecraft:geometry", mapping.geometry());
+        JsonObject geometryComponent = new JsonObject();
+        geometryComponent.addProperty("identifier", mapping.geometry());
+        if (!mapping.geometry().equals("minecraft:geometry.full_block")) {
+            geometryComponent.addProperty("culling_shape", "minecraft:empty");
+        }
+        components.add("minecraft:geometry", geometryComponent);
         JsonObject materials = new JsonObject();
         mapping.materials().forEach((face, materialMapping) -> {
             JsonObject material = new JsonObject();
@@ -486,11 +504,47 @@ public final class BlocksTranslator {
             materials.add(face, material);
         });
         components.add("minecraft:material_instances", materials);
-        components.add("minecraft:collision_box", fullBlockBox());
-        components.add("minecraft:selection_box", fullBlockBox());
+        components.add("minecraft:collision_box", behaviorBox(mapping.hitbox(), true));
+        JsonArray selectionSource = mapping.interactionHitbox() != null
+                ? mapping.interactionHitbox() : mapping.hitbox();
+        components.add("minecraft:selection_box", behaviorBox(selectionSource, false));
         definition.add("components", components);
         block.add("minecraft:block", definition);
         return block;
+    }
+
+
+    /** Behavior-pack box: union of the hitbox boxes, or disabled/full. */
+    private static JsonObject behaviorBox(JsonArray hitbox, boolean collision) {
+        JsonObject box = new JsonObject();
+        if (hitbox == null || hitbox.isEmpty()) {
+            if (collision) {
+                box.addProperty("enabled", false);
+                return box;
+            }
+            return fullBlockBox();
+        }
+        double minX = 1, minY = 1, minZ = 1, maxX = 0, maxY = 0, maxZ = 0;
+        for (JsonElement element : hitbox) {
+            JsonArray v = element.getAsJsonArray();
+            minX = Math.min(minX, Math.max(0, Math.min(1, v.get(0).getAsDouble())));
+            minY = Math.min(minY, Math.max(0, Math.min(1, v.get(1).getAsDouble())));
+            minZ = Math.min(minZ, Math.max(0, Math.min(1, v.get(2).getAsDouble())));
+            maxX = Math.max(maxX, Math.max(0, Math.min(1, v.get(3).getAsDouble())));
+            maxY = Math.max(maxY, Math.max(0, Math.min(1, v.get(4).getAsDouble())));
+            maxZ = Math.max(maxZ, Math.max(0, Math.min(1, v.get(5).getAsDouble())));
+        }
+        JsonArray origin = new JsonArray();
+        origin.add((minX - 0.5) * 16);
+        origin.add(minY * 16);
+        origin.add((minZ - 0.5) * 16);
+        JsonArray size = new JsonArray();
+        size.add((maxX - minX) * 16);
+        size.add((maxY - minY) * 16);
+        size.add((maxZ - minZ) * 16);
+        box.add("origin", origin);
+        box.add("size", size);
+        return box;
     }
 
     private static JsonObject fullBlockBox() {
@@ -520,6 +574,15 @@ public final class BlocksTranslator {
             entry.addProperty("geometry", mapping.geometry());
             entry.addProperty("rotation", mapping.rotation());
             entry.addProperty("rotatable", mapping.rotatable());
+            JsonArray rotations = new JsonArray();
+            mapping.rotations().forEach(rotations::add);
+            entry.add("rotations", rotations);
+            if (mapping.hitbox() != null) {
+                entry.add("hitbox", mapping.hitbox());
+            }
+            if (mapping.interactionHitbox() != null) {
+                entry.add("interaction_hitbox", mapping.interactionHitbox());
+            }
             JsonObject materials = new JsonObject();
             mapping.materials().forEach((face, materialMapping) -> {
                 JsonObject material = new JsonObject();
@@ -643,8 +706,340 @@ public final class BlocksTranslator {
             String geometry,
             Map<String, MaterialMapping> materials,
             int rotation,
-            boolean rotatable
+            boolean rotatable,
+            java.util.List<Integer> rotations,
+            JsonArray hitbox,
+            JsonArray interactionHitbox
     ) {
+    }
+
+    private static final Map<String, JsonArray> HITBOX_CACHE = new HashMap<>();
+
+    private static Map<String, Path> HITBOX_FILES;
+
+    private static double coord(JsonObject point, String axis) {
+        JsonElement value = point == null ? null : point.get(axis);
+        return value == null || !value.isJsonPrimitive() ? 0.0 : value.getAsDouble();
+    }
+
+    /**
+     * HitboxType references one of ~258 shared hitbox definitions
+     * (Boxes with Min/Max in block units). Every block pointing at the
+     * same hitbox shares the same voxel shape in the client registry,
+     * which is what keeps us under the 4,500 shape limit.
+     */
+    private static JsonArray hitboxBoxes(BlockType blockType, Path resourcePackDirectory, JsonObject json, String field) {
+        String hitboxType = null;
+        try {
+            Object value = blockType.getClass().getMethod("get" + field).invoke(blockType);
+            hitboxType = value == null ? null : String.valueOf(value);
+        } catch (ReflectiveOperationException ignored) {
+        }
+        if ((hitboxType == null || hitboxType.isBlank()) && json != null
+                && json.has(field) && json.get(field).isJsonPrimitive()) {
+            hitboxType = json.get(field).getAsString();
+        }
+        if (hitboxType == null || hitboxType.isBlank()) {
+            return null;
+        }
+        if (HITBOX_CACHE.containsKey(hitboxType)) {
+            return HITBOX_CACHE.get(hitboxType);
+        }
+        JsonArray boxes = null;
+        Path serverAssets = serverAssetsDirectory(resourcePackDirectory);
+        if (serverAssets != null && Files.isDirectory(serverAssets)) {
+            try {
+                // HitboxType is only a name; the file lives in a subfolder
+                // the block does not name. Index every hitbox file once by
+                // file name (258 names, all unique) instead of walking the
+                // whole extracted assets tree per hitbox type.
+                if (HITBOX_FILES == null) {
+                    HITBOX_FILES = new HashMap<>();
+                    try (Stream<Path> files = Files.walk(serverAssets)) {
+                        files.filter(Files::isRegularFile)
+                                .filter(f -> f.toString().toLowerCase(Locale.ROOT).contains("hitbox"))
+                                .forEach(f -> HITBOX_FILES.putIfAbsent(
+                                        f.getFileName().toString().toLowerCase(Locale.ROOT), f));
+                    }
+                }
+                Path file = HITBOX_FILES.get(hitboxType.toLowerCase(Locale.ROOT) + ".json");
+                if (file != null) {
+                    JsonObject root = readJsonObject(file);
+                    JsonArray raw = root.getAsJsonArray("Boxes");
+                    if (raw != null && !raw.isEmpty()) {
+                        boxes = new JsonArray();
+                        for (JsonElement element : raw) {
+                            JsonObject box = element.getAsJsonObject();
+                            JsonObject min = box.getAsJsonObject("Min");
+                            JsonObject max = box.getAsJsonObject("Max");
+                            // Some hitboxes omit a coordinate (Torch_Medium
+                            // has no Min.Y, Teleporter no Min.Z): omitted
+                            // means 0, not a reason to drop the whole box.
+                            JsonArray values = new JsonArray();
+                            values.add(coord(min, "X"));
+                            values.add(coord(min, "Y"));
+                            values.add(coord(min, "Z"));
+                            values.add(coord(max, "X"));
+                            values.add(coord(max, "Y"));
+                            values.add(coord(max, "Z"));
+                            boxes.add(values);
+                        }
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) {
+            }
+        }
+        HITBOX_CACHE.put(hitboxType, boxes);
+        return boxes;
+    }
+
+    /**
+     * The rotation indices a block can actually carry, from its
+     * VariantRotation/RandomRotation values. Declaring only these keeps
+     * permutation counts low; declaring all 64 brings back "?" blocks.
+     * Index = roll * 16 + pitch * 4 + yaw.
+     */
+    private static java.util.List<Integer> rotationSet(BlockType blockType, JsonObject json) {
+        java.util.Set<Integer> rotations = new java.util.TreeSet<>();
+        rotations.add(0);
+        String variant = enumValue(blockType, "getVariantRotation");
+        if ((variant.isEmpty() || variant.equals("none")) && json != null) {
+            variant = jsonString(json, "VariantRotation");
+        }
+        switch (variant) {
+            case "nesw", "wall" -> rotations.addAll(java.util.List.of(0, 1, 2, 3));
+            case "updown", "updownnesw" -> {
+                // Slabs/branches carry pitch 90 too (e.g. index 5 =
+                // yaw 90 + pitch 90), not only upright/inverted.
+                for (int rotation = 0; rotation < 16; rotation++) {
+                    rotations.add(rotation);
+                }
+            }
+            case "pipe", "doublepipe", "doblepipe" -> {
+                for (int rotation = 0; rotation < 16; rotation++) {
+                    rotations.add(rotation);
+                }
+            }
+            default -> {
+            }
+        }
+        String random = enumValue(blockType, "getRandomRotation");
+        if ((random.isEmpty() || random.equals("none")) && json != null) {
+            random = jsonString(json, "RandomRotation");
+        }
+        switch (random) {
+            case "yawstep90", "yawstep1xz" -> rotations.addAll(
+                    java.util.List.of(0, 1, 2, 3));
+            case "yawpitchstep1" -> {
+                for (int rotation = 0; rotation < 16; rotation++) {
+                    rotations.add(rotation);
+                }
+            }
+            case "yawpitchrollstep1" -> {
+                for (int rotation = 0; rotation < 64; rotation++) {
+                    rotations.add(rotation);
+                }
+            }
+            default -> {
+            }
+        }
+        return java.util.List.copyOf(rotations);
+    }
+
+    private static JsonArray rotatedHitbox(JsonArray hitbox, int rotation) {
+        if (hitbox == null) {
+            return null;
+        }
+        int yaw = rotation & 3;
+        int pitch = (rotation >> 2) & 3;
+        int roll = (rotation >> 4) & 3;
+        JsonArray rotated = new JsonArray();
+        for (JsonElement element : hitbox) {
+            JsonArray values = element.getAsJsonArray();
+            double[] min = {values.get(0).getAsDouble(), values.get(1).getAsDouble(),
+                    values.get(2).getAsDouble()};
+            double[] max = {values.get(3).getAsDouble(), values.get(4).getAsDouble(),
+                    values.get(5).getAsDouble()};
+            double[][] corners = new double[8][];
+            int index = 0;
+            for (double x : new double[]{min[0], max[0]}) {
+                for (double y : new double[]{min[1], max[1]}) {
+                    for (double z : new double[]{min[2], max[2]}) {
+                        double[] point = {x - 0.5, y - 0.5, z - 0.5};
+                        for (int i = 0; i < pitch; i++) {
+                            point = new double[]{point[0], -point[2], point[1]};
+                        }
+                        for (int i = 0; i < yaw; i++) {
+                            point = new double[]{-point[2], point[1], point[0]};
+                        }
+                        for (int i = 0; i < roll; i++) {
+                            point = new double[]{-point[1], point[0], point[2]};
+                        }
+                        corners[index++] = point;
+                    }
+                }
+            }
+            JsonArray box = new JsonArray();
+            for (int axis = 0; axis < 3; axis++) {
+                double low = Double.MAX_VALUE;
+                for (double[] corner : corners) {
+                    low = Math.min(low, corner[axis]);
+                }
+                box.add(low + 0.5);
+            }
+            for (int axis = 0; axis < 3; axis++) {
+                double high = -Double.MAX_VALUE;
+                for (double[] corner : corners) {
+                    high = Math.max(high, corner[axis]);
+                }
+                box.add(high + 0.5);
+            }
+            rotated.add(box);
+        }
+        return rotated;
+    }
+
+    private static String jsonString(JsonObject json, String field) {
+        JsonElement element = json == null ? null : json.get(field);
+        return element != null && element.isJsonPrimitive()
+                && element.getAsJsonPrimitive().isString()
+                ? element.getAsString().toLowerCase(Locale.ROOT).replace("_", "")
+                : "";
+    }
+
+    private static boolean jsonRotatable(JsonObject json) {
+        if (json == null) {
+            return false;
+        }
+        String variant = jsonString(json, "VariantRotation");
+        String random = jsonString(json, "RandomRotation");
+        String flip = jsonString(json, "FlipType");
+        return (!variant.isEmpty() && !variant.equals("none"))
+                || (!random.isEmpty() && !random.equals("none"))
+                || (!flip.isEmpty() && !flip.equals("symmetric"));
+    }
+
+    /**
+     * Extracted Hytale assets live in modDirectory/server (see
+     * ItemsTranslator), while resourcePackDirectory is
+     * modDirectory/resource_packs/Hytale Items. Resolving "server" from
+     * the resource_packs folder pointed at a directory that does not
+     * exist, so item JSONs and hitbox files were silently never found.
+     */
+    private static Path serverAssetsDirectory(Path resourcePackDirectory) {
+        Path resourcePacks = resourcePackDirectory.getParent();
+        if (resourcePacks == null) {
+            return null;
+        }
+        Path modDirectory = resourcePacks.getParent();
+        Path inMod = modDirectory == null ? null : modDirectory.resolve("server");
+        if (inMod != null && Files.isDirectory(inMod)) {
+            return inMod;
+        }
+        Path inPacks = resourcePacks.resolve("server");
+        return Files.isDirectory(inPacks) ? inPacks : inMod;
+    }
+
+    private static Map<String, JsonObject> loadItemJsons(Path resourcePackDirectory) {
+        Map<String, JsonObject> items = new HashMap<>();
+        Path serverAssets = serverAssetsDirectory(resourcePackDirectory);
+        if (serverAssets == null) {
+            return items;
+        }
+        Path itemsDirectory = serverAssets.resolve(Path.of("Server", "Item", "Items"));
+        if (!Files.isDirectory(itemsDirectory)) {
+            return items;
+        }
+        try (Stream<Path> files = Files.walk(itemsDirectory)) {
+            for (Path file : files.filter(Files::isRegularFile)
+                    .filter(f -> f.getFileName().toString().endsWith(".json")).toList()) {
+                try {
+                    String name = file.getFileName().toString();
+                    items.putIfAbsent(name.substring(0, name.length() - 5), readJsonObject(file));
+                } catch (IOException | RuntimeException ignored) {
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return items;
+    }
+
+    private static JsonObject resolvedBlockTypeJson(
+            String blockId, Map<String, JsonObject> itemsById) {
+        if (blockId == null) {
+            return null;
+        }
+        String baseId = blockId.contains("_State_Definitions_")
+                ? blockId.substring(0, blockId.indexOf("_State_Definitions_"))
+                : blockId;
+        JsonObject item = resolveParentJson(baseId, itemsById, new java.util.TreeSet<>());
+        if (item == null || !item.has("BlockType")
+                || !item.get("BlockType").isJsonObject()) {
+            return null;
+        }
+        JsonObject blockType = item.getAsJsonObject("BlockType").deepCopy();
+        if (blockId.contains("_State_Definitions_")) {
+            String state = blockId.substring(
+                    blockId.indexOf("_State_Definitions_") + "_State_Definitions_".length());
+            JsonObject definitions = blockType.has("State")
+                    && blockType.getAsJsonObject("State").has("Definitions")
+                    ? blockType.getAsJsonObject("State").getAsJsonObject("Definitions")
+                    : null;
+            if (definitions != null) {
+                for (Map.Entry<String, JsonElement> entry : definitions.entrySet()) {
+                    if (entry.getKey().equalsIgnoreCase(state)
+                            && entry.getValue().isJsonObject()) {
+                        for (Map.Entry<String, JsonElement> field
+                                : entry.getValue().getAsJsonObject().entrySet()) {
+                            blockType.add(field.getKey(), field.getValue().deepCopy());
+                        }
+                    }
+                }
+            }
+        }
+        return blockType;
+    }
+
+    private static JsonObject resolveParentJson(
+            String itemId, Map<String, JsonObject> itemsById, java.util.Set<String> seen) {
+        JsonObject item = itemsById.get(itemId);
+        if (item == null || !seen.add(itemId)) {
+            return item;
+        }
+        JsonElement parentElement = item.get("Parent");
+        if (parentElement == null || !parentElement.isJsonPrimitive()
+                || !parentElement.getAsJsonPrimitive().isString()) {
+            return item;
+        }
+        JsonObject parent = resolveParentJson(
+                parentElement.getAsString(), itemsById, seen);
+        if (parent == null) {
+            return item;
+        }
+        JsonObject merged = parent.deepCopy();
+        for (Map.Entry<String, JsonElement> entry : item.entrySet()) {
+            if (entry.getKey().equals("BlockType") && entry.getValue().isJsonObject()
+                    && merged.has("BlockType") && merged.get("BlockType").isJsonObject()) {
+                JsonObject blockType = merged.getAsJsonObject("BlockType");
+                for (Map.Entry<String, JsonElement> field
+                        : entry.getValue().getAsJsonObject().entrySet()) {
+                    blockType.add(field.getKey(), field.getValue().deepCopy());
+                }
+            } else if (!entry.getKey().equals("Parent")) {
+                merged.add(entry.getKey(), entry.getValue().deepCopy());
+            }
+        }
+        return merged;
+    }
+
+    private static String enumValue(BlockType blockType, String method) {
+        try {
+            Object value = blockType.getClass().getMethod(method).invoke(blockType);
+            return value == null ? "" : String.valueOf(value)
+                    .toLowerCase(java.util.Locale.ROOT).replace("_", "");
+        } catch (ReflectiveOperationException e) {
+            return "";
+        }
     }
 
     /**

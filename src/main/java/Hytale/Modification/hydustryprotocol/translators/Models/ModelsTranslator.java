@@ -103,11 +103,8 @@ public final class ModelsTranslator {
             if (builder.bounds.width() > 30 || builder.bounds.height() > 30 || builder.bounds.depth() > 30) {
                 oversizedModels++;
             }
-            writeGeometry(blockModelsDirectory, geometryIdentifier, builder, textureDimensions);
-            if (!request.rotatable.isEmpty()) {
-                writeRotatedGeometries(blockModelsDirectory, geometryIdentifier, builder,
-                        textureDimensions, request.rotatable);
-            }
+            writeGeometry(blockModelsDirectory, geometryIdentifier, builder, textureDimensions,
+                    request.rotatable);
             indexEntries.add(indexEntry(request, geometryIdentifier, textureDimensions));
             geometryCount++;
             shapeCount += builder.shapeCount;
@@ -144,11 +141,53 @@ public final class ModelsTranslator {
 
     private static java.util.Set<Integer> rotationVariants(
             JsonObject blockType) {
+        // Pre-rotated geometries only for rotations this block type can
+        // carry. Index = roll * 16 + pitch * 4 + yaw.
         java.util.Set<Integer> variants = new java.util.TreeSet<>();
-        if (isRotatable(blockType)) {
-            variants.addAll(java.util.List.of(1, 2, 3, 8, 9, 10, 11));
+        String variant = stringValue(blockType, "VariantRotation");
+        switch (variant) {
+            case "nesw", "wall" -> variants.addAll(java.util.List.of(1, 2, 3));
+            case "updown", "updownnesw" -> {
+                for (int rotation = 1; rotation < 16; rotation++) {
+                    variants.add(rotation);
+                }
+            }
+            case "pipe", "doublepipe", "doblepipe" -> {
+                // Slabs/logs/branches: yaw+pitch covers bottom/top and
+                // every vertical facing; Pipe alone is not only the
+                // three tube axes once slabs use it.
+                for (int rotation = 1; rotation < 16; rotation++) {
+                    variants.add(rotation);
+                }
+            }
+            default -> {
+            }
+        }
+        String random = stringValue(blockType, "RandomRotation");
+        switch (random) {
+            case "yawstep90", "yawstep1xz" -> variants.addAll(java.util.List.of(1, 2, 3));
+            case "yawpitchstep1" -> {
+                for (int rotation = 1; rotation < 16; rotation++) {
+                    variants.add(rotation);
+                }
+            }
+            case "yawpitchrollstep1" -> {
+                for (int rotation = 1; rotation < 64; rotation++) {
+                    variants.add(rotation);
+                }
+            }
+            default -> {
+            }
         }
         return variants;
+    }
+
+    private static String stringValue(JsonObject object, String field) {
+        JsonElement element = object.get(field);
+        return element != null && element.isJsonPrimitive()
+                && element.getAsJsonPrimitive().isString()
+                ? element.getAsString().toLowerCase(java.util.Locale.ROOT).replace("_", "")
+                : "";
     }
 
     private static boolean nonDefault(JsonObject object, String field, String defaultValue) {
@@ -174,14 +213,19 @@ public final class ModelsTranslator {
         for (int rotation : rotations) {
             int yaw = rotation & 3;
             int pitch = (rotation >> 2) & 3;
+            int roll = (rotation >> 4) & 3;
             JsonArray bones = JsonParser.parseString(GSON.toJson(builder.bones)).getAsJsonArray();
             for (JsonElement boneElement : bones) {
                 boneElement.getAsJsonObject().addProperty("parent", "hydustry_rotation_root");
             }
             JsonObject rootBone = new JsonObject();
             rootBone.addProperty("name", "hydustry_rotation_root");
-            rootBone.add("pivot", vectorArray(0, pitch == 2 ? 8 : 0, 0));
-            rootBone.add("rotation", vectorArray(pitch * 90.0, -yaw * 90.0, 0));
+            // Rotate around the block centre: pivoting at the base
+            // sends pitch/roll variants outside the block volume and
+            // the client discards the geometry (invalid voxel shape
+            // handle, culling defaults to minecraft:empty).
+            rootBone.add("pivot", vectorArray(0, 8, 0));
+            rootBone.add("rotation", vectorArray(pitch * 90.0, -yaw * 90.0, -roll * 90.0));
             JsonArray allBones = new JsonArray();
             allBones.add(rootBone);
             allBones.addAll(bones);
@@ -219,6 +263,10 @@ public final class ModelsTranslator {
     private static Map<String, ModelRequest> collectModelRequests(Path itemsDirectory) throws IOException {
         Map<String, ModelRequest> requests = new TreeMap<>();
         Map<String, JsonObject> itemsById = new TreeMap<>();
+        // "Parent" values are bare item ids (e.g. Wood_Oak_Branch_Long),
+        // while itemsById keys are lowercased relative paths, so parent
+        // lookups against itemsById never matched. Index by file name too.
+        Map<String, JsonObject> itemsByBareId = new TreeMap<>();
         try (Stream<Path> files = Files.walk(itemsDirectory)) {
             for (Path jsonFile : files.filter(Files::isRegularFile)
                     .filter(path -> path.getFileName().toString().endsWith(".json"))
@@ -237,10 +285,13 @@ public final class ModelsTranslator {
 
                 String itemId = assetIdentifier(itemsDirectory.relativize(jsonFile));
                 itemsById.put(itemId, item);
+                String fileName = jsonFile.getFileName().toString();
+                itemsByBareId.putIfAbsent(
+                        fileName.substring(0, fileName.length() - ".json".length()), item);
             }
         }
         for (Map.Entry<String, JsonObject> entry : itemsById.entrySet()) {
-            JsonObject item = resolveParent(entry.getValue(), itemsById, new TreeSet<>());
+            JsonObject item = resolveParent(entry.getValue(), itemsByBareId, new TreeSet<>());
             JsonElement blockType = item.get("BlockType");
             if (blockType == null || !blockType.isJsonObject()) {
                 continue;
@@ -772,7 +823,8 @@ public final class ModelsTranslator {
             Path outputDirectory,
             String identifier,
             GeometryBuilder builder,
-            TextureDimensions dimensions
+            TextureDimensions dimensions,
+            java.util.Set<Integer> rotations
     ) throws IOException {
         JsonObject description = new JsonObject();
         description.addProperty("identifier", identifier);
@@ -789,7 +841,37 @@ public final class ModelsTranslator {
 
         JsonObject geometry = new JsonObject();
         geometry.add("description", description);
-        geometry.add("bones", builder.bones);
+        if (rotations == null || rotations.isEmpty()) {
+            geometry.add("bones", builder.bones);
+        } else {
+            // One geometry per block, one subshape bone group per
+            // rotation: subshape_rot_N wraps a copy of the model bones
+            // rotated exactly for that index. Permutations toggle
+            // bone_visibility, so the client registers one shape for
+            // the block instead of one per _rN variant.
+            JsonArray allBones = new JsonArray();
+            java.util.Set<Integer> allRotations = new java.util.TreeSet<>(rotations);
+            allRotations.add(0);
+            for (int rotation : allRotations) {
+                int yaw = rotation & 3;
+                int pitch = (rotation >> 2) & 3;
+                int roll = (rotation >> 4) & 3;
+                JsonObject rootBone = new JsonObject();
+                rootBone.addProperty("name", "subshape_rot_" + rotation);
+                rootBone.add("pivot", vectorArray(0, 8, 0));
+                rootBone.add("rotation", vectorArray(pitch * 90.0, -yaw * 90.0, -roll * 90.0));
+                allBones.add(rootBone);
+                JsonArray bones = JsonParser.parseString(GSON.toJson(builder.bones)).getAsJsonArray();
+                for (JsonElement boneElement : bones) {
+                    JsonObject bone = boneElement.getAsJsonObject();
+                    String name = bone.has("name") ? bone.get("name").getAsString() : "bone";
+                    bone.addProperty("name", name + "_rot_" + rotation);
+                    bone.addProperty("parent", "subshape_rot_" + rotation);
+                    allBones.add(bone);
+                }
+            }
+            geometry.add("bones", allBones);
+        }
         JsonArray geometries = new JsonArray();
         geometries.add(geometry);
 

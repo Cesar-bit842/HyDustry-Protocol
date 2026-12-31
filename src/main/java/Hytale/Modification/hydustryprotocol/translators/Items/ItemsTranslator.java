@@ -213,6 +213,10 @@ public final class ItemsTranslator {
         Set<String> tintedTextures = new TreeSet<>();
 
         Map<String, JsonObject> itemsById = new TreeMap<>();
+        // "Parent" values are bare item ids (e.g. Wood_Oak_Branch_Long),
+        // while itemsById keys are lowercased relative paths, so parent
+        // lookups against itemsById never matched. Index by file name too.
+        Map<String, JsonObject> itemsByBareId = new TreeMap<>();
         Map<String, Path> itemFiles = new TreeMap<>();
         try (Stream<Path> files = Files.walk(itemsDirectory)) {
             for (Path jsonFile : files.filter(Files::isRegularFile)
@@ -232,11 +236,14 @@ public final class ItemsTranslator {
 
                 String itemId = assetIdentifier(itemsDirectory.relativize(jsonFile));
                 itemsById.put(itemId, item);
+                String fileName = jsonFile.getFileName().toString();
+                itemsByBareId.putIfAbsent(
+                        fileName.substring(0, fileName.length() - ".json".length()), item);
             }
         }
         for (Map.Entry<String, JsonObject> entry : itemsById.entrySet()) {
             String itemId = entry.getKey();
-            JsonObject item = resolveParent(entry.getValue(), itemsById, new TreeSet<>());
+            JsonObject item = resolveParent(entry.getValue(), itemsByBareId, new TreeSet<>());
             {
                 JsonElement icon = item.get("Icon");
                 if (icon != null && icon.isJsonPrimitive() && icon.getAsJsonPrimitive().isString()) {

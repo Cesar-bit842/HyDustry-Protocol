@@ -47,7 +47,13 @@ final class HytaleBlockSectionDecoder {
         for (int i = 0; i < rotations.length; i++) {
             rotations[i] &= 63;
         }
-        return new DecodedSection(blocks.values(), rotations);
+        // The rotation palette values run one cell behind the block
+        // palette: the rotation stored at index i-1 belongs to the block
+        // at index i (a stair took its +x neighbour's rotation until this
+        // shift). Shift once here so every reader sees aligned data.
+        int[] alignedRotations = new int[BLOCK_COUNT];
+        System.arraycopy(rotations, 0, alignedRotations, 1, BLOCK_COUNT - 1);
+        return new DecodedSection(blocks.values(), alignedRotations);
     }
 
     private static PaletteResult readPalette(ByteBuffer input, boolean readValues) throws IOException {

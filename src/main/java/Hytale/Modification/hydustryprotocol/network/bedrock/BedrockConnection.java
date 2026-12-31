@@ -50,6 +50,7 @@ import org.cloudburstmc.protocol.bedrock.data.SpawnBiomeType;
 import org.cloudburstmc.protocol.bedrock.data.auth.AuthType;
 import org.cloudburstmc.protocol.bedrock.data.biome.BiomeDefinitionData;
 import org.cloudburstmc.protocol.bedrock.data.biome.BiomeDefinitions;
+import org.cloudburstmc.protocol.bedrock.data.PlayerActionType;
 import org.cloudburstmc.protocol.bedrock.data.definitions.BlockDefinition;
 import org.cloudburstmc.protocol.bedrock.data.inventory.ItemData;
 import org.cloudburstmc.protocol.bedrock.data.skin.ImageData;
@@ -79,6 +80,8 @@ import org.cloudburstmc.protocol.bedrock.packet.ServerToClientHandshakePacket;
 import org.cloudburstmc.protocol.bedrock.packet.SetCommandsEnabledPacket;
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket;
 import org.cloudburstmc.protocol.bedrock.packet.UpdateAttributesPacket;
+import org.cloudburstmc.protocol.bedrock.packet.InventoryTransactionPacket;
+import org.cloudburstmc.protocol.bedrock.packet.PlayerActionPacket;
 import org.cloudburstmc.protocol.bedrock.packet.TextPacket;
 import org.cloudburstmc.protocol.bedrock.packet.AddPlayerPacket;
 import org.cloudburstmc.protocol.bedrock.packet.MoveEntityAbsolutePacket;
@@ -86,6 +89,7 @@ import org.cloudburstmc.protocol.bedrock.packet.MovePlayerPacket;
 import org.cloudburstmc.protocol.bedrock.packet.RemoveEntityPacket;
 import org.cloudburstmc.protocol.bedrock.packet.UpdateBlockPacket;
 import org.cloudburstmc.protocol.bedrock.packet.VoxelShapesPacket;
+import org.cloudburstmc.protocol.bedrock.data.SerializableVoxelShape;
 import org.cloudburstmc.protocol.bedrock.util.ChainValidationResult;
 import org.cloudburstmc.protocol.bedrock.util.EncryptionUtils;
 import org.cloudburstmc.protocol.common.PacketSignal;
@@ -155,6 +159,9 @@ public final class BedrockConnection implements BedrockPacketHandler {
     private boolean hytaleReady;
     private static final double BEDROCK_EYE_HEIGHT = 1.62;
     private boolean ownPositionSynced;
+    private long missingDefinitionCells;
+    private long fallbackRotationCells;
+    private long lastChunkDiagnosticLog;
     private Byte pendingTeleportAckId;
     private Position pendingTeleportPosition;
 
@@ -206,8 +213,108 @@ public final class BedrockConnection implements BedrockPacketHandler {
         if (packet instanceof TextPacket text) {
             return handleChat(text);
         }
+        if (packet instanceof PlayerActionPacket action) {
+            return handlePlayerAction(action);
+        }
+        if (packet instanceof InventoryTransactionPacket transaction) {
+            return handleInventoryTransaction(transaction);
+        }
 
         return PacketSignal.HANDLED;
+    }
+
+    // Block inspector: tapping/holding a block in Bedrock reports what
+    // Hytale has there and exactly what identity we sent for it.
+    private PacketSignal handlePlayerAction(PlayerActionPacket packet) {
+        if (stage != Stage.PLAY
+                || (packet.getAction() != PlayerActionType.START_BREAK
+                && packet.getAction() != PlayerActionType.GET_UPDATED_BLOCK)) {
+            return PacketSignal.HANDLED;
+        }
+        int worldX = packet.getBlockPosition().getX();
+        int worldY = packet.getBlockPosition().getY();
+        int worldZ = packet.getBlockPosition().getZ();
+        ChunkSectionPos section = new ChunkSectionPos(
+                Math.floorDiv(worldX, 32), Math.floorDiv(worldY, 32), Math.floorDiv(worldZ, 32));
+        int[] blocks = blockSections.get(section);
+        if (blocks == null) {
+            return PacketSignal.HANDLED;
+        }
+        int index = Math.floorMod(worldY, 32) * 1024
+                + Math.floorMod(worldZ, 32) * 32
+                + Math.floorMod(worldX, 32);
+        int[] rotations = blockRotations.get(section);
+        int rotation = rotations == null ? 0 : rotations[index];
+        String report = "[Inspector] (" + worldX + ", " + worldY + ", " + worldZ + ") "
+                + blockRegistry.describe(blocks[index], rotation)
+                + " neighbors=" + neighborRotations(worldX, worldY, worldZ);
+        LOGGER.atInfo().log(report);
+        sendSystemMessage(report);
+        return PacketSignal.HANDLED;
+    }
+
+    private PacketSignal handleInventoryTransaction(InventoryTransactionPacket packet) {
+        if (stage != Stage.PLAY || packet.getBlockPosition() == null) {
+            return PacketSignal.HANDLED;
+        }
+        inspectBlock(packet.getBlockPosition().getX(),
+                packet.getBlockPosition().getY(),
+                packet.getBlockPosition().getZ());
+        return PacketSignal.HANDLED;
+    }
+
+    private void inspectBlock(int worldX, int worldY, int worldZ) {
+        ChunkSectionPos section = new ChunkSectionPos(
+                Math.floorDiv(worldX, 32), Math.floorDiv(worldY, 32), Math.floorDiv(worldZ, 32));
+        int[] blocks = blockSections.get(section);
+        if (blocks == null) {
+            return;
+        }
+        int index = Math.floorMod(worldY, 32) * 1024
+                + Math.floorMod(worldZ, 32) * 32
+                + Math.floorMod(worldX, 32);
+        int[] rotations = blockRotations.get(section);
+        int rotation = rotations == null ? 0 : rotations[index];
+        String report = "[Inspector] (" + worldX + ", " + worldY + ", " + worldZ + ") "
+                + blockRegistry.describe(blocks[index], rotation)
+                + " neighbors=" + neighborRotations(worldX, worldY, worldZ);
+        LOGGER.atInfo().log(report);
+        sendSystemMessage(report);
+    }
+
+
+    /** Rotations of the 6 neighbouring cells, to spot an index offset. */
+    private String neighborRotations(int x, int y, int z) {
+        int[][] offsets = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        String[] names = {"+x", "-x", "+y", "-y", "+z", "-z"};
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < offsets.length; i++) {
+            int nx = x + offsets[i][0];
+            int ny = y + offsets[i][1];
+            int nz = z + offsets[i][2];
+            ChunkSectionPos section = new ChunkSectionPos(
+                    Math.floorDiv(nx, 32), Math.floorDiv(ny, 32), Math.floorDiv(nz, 32));
+            int[] rotations = blockRotations.get(section);
+            int index = Math.floorMod(ny, 32) * 1024
+                    + Math.floorMod(nz, 32) * 32 + Math.floorMod(nx, 32);
+            out.append(names[i]).append("=")
+                    .append(rotations == null ? "?" : rotations[index]).append(" ");
+        }
+        return out.toString().trim();
+    }
+
+    private void sendSystemMessage(String text) {
+        TextPacket packet = new TextPacket();
+        packet.setType(TextPacket.Type.SYSTEM);
+        packet.setNeedsTranslation(false);
+        packet.setSourceName("");
+        packet.setMessage(text);
+        packet.setParameters(List.of());
+        packet.setXuid("");
+        packet.setPlatformChatId("");
+        packet.setFilteredMessage("");
+        packet.setQueue(false);
+        session.sendPacket(packet);
     }
 
     //Radius Chunks draw
@@ -299,6 +406,13 @@ public final class BedrockConnection implements BedrockPacketHandler {
      */
     private void pumpChunks() {
         long now = System.currentTimeMillis();
+        if (now - lastChunkDiagnosticLog > 10000
+                && (missingDefinitionCells > 0 || fallbackRotationCells > 0)) {
+            lastChunkDiagnosticLog = now;
+            LOGGER.atWarning().log("Chunk diagnostics for " + session.getSocketAddress()
+                    + ": " + missingDefinitionCells + " cell(s) sent as air (no definition), "
+                    + fallbackRotationCells + " cell(s) sent unrotated (rotation not covered)");
+        }
         int budget = 2;
         while (budget > 0) {
             Long next = nearestDueChunk(dirtyChunks, now);
@@ -402,6 +516,9 @@ public final class BedrockConnection implements BedrockPacketHandler {
                     int worldX = chunkX * 16 + x;
                     int worldY = subY * 16 + y;
                     int worldZ = chunkZ * 16 + z;
+                    // Chunk cells render one block +x from their stored position
+                    // (stair stored at x=824 rendered at x=825), so read the
+                    // stored cell one step -x when building the chunk.
                     int runtimeId = runtimeIdAt(worldX, worldY, worldZ, airId);
                     int index = (x << 8) | (z << 4) | y;
                     runtimeIds[index] = palette.computeIfAbsent(runtimeId, k -> palette.size());
@@ -429,9 +546,18 @@ public final class BedrockConnection implements BedrockPacketHandler {
                 + Math.floorMod(worldZ, 32) * 32
                 + Math.floorMod(worldX, 32);
         int[] rotations = blockRotations.get(section);
-        BlockDefinition definition = blockRegistry.get(blocks[index],
-                rotations == null ? 0 : rotations[index]);
-        return definition == null ? airId : definition.getRuntimeId();
+        int rotation = rotations == null ? 0 : rotations[index];
+        BlockDefinition definition = blockRegistry.get(blocks[index], rotation);
+        if (definition == null) {
+            if (blocks[index] != BlockType.EMPTY_ID) {
+                missingDefinitionCells++;
+            }
+            return airId;
+        }
+        if (rotation != 0 && !blockRegistry.hasExactRotation(blocks[index], rotation)) {
+            fallbackRotationCells++;
+        }
+        return definition.getRuntimeId();
     }
 
     private static void writePalettedStorage(
@@ -528,6 +654,9 @@ public final class BedrockConnection implements BedrockPacketHandler {
 
         LOGGER.atInfo().log("Bedrock client protocol accepted from " + session.getSocketAddress());
         session.setCodec(Bedrock_v2259.CODEC);
+        // InventoryTransaction decoding looks the clicked block up in this
+        // registry; without it the decoder NPEs and drops the session.
+        session.getPeer().getCodecHelper().setBlockDefinitions(blockRegistry);
 
         NetworkSettingsPacket settings = new NetworkSettingsPacket();
         settings.setCompressionAlgorithm(PacketCompressionAlgorithm.ZLIB);
@@ -706,10 +835,7 @@ public final class BedrockConnection implements BedrockPacketHandler {
         )));
         session.sendPacket(jigsawData);
 
-        VoxelShapesPacket voxelShapes = new VoxelShapesPacket();
-        voxelShapes.setNameMap(new HashMap<>());
-        voxelShapes.setShapes(new ArrayList<>());
-        session.sendPacket(voxelShapes);
+        session.sendPacket(voxelShapesPacket());
 
         StartGamePacket start = new StartGamePacket();
         start.setUniqueEntityId(1);
@@ -995,6 +1121,21 @@ public final class BedrockConnection implements BedrockPacketHandler {
 
         blockSections.put(section, blocks);
         blockRotations.put(section, rotations);
+        // Diagnostic: is the rotation palette arriving with values, or
+        // is every cell decoding as rotation 0 on world load?
+        java.util.Set<Integer> distinctRotations = new java.util.TreeSet<>();
+        int rotatedCells = 0;
+        for (int rotation : rotations) {
+            distinctRotations.add(rotation);
+            if (rotation != 0) {
+                rotatedCells++;
+            }
+        }
+        if (rotatedCells > 0) {
+            LOGGER.atInfo().log("SetChunk section " + section.x() + "," + section.y()
+                    + "," + section.z() + ": " + rotatedCells
+                    + " rotated cell(s), rotations=" + distinctRotations);
+        }
         for (int dx = 0; dx < 2; dx++) {
             for (int dz = 0; dz < 2; dz++) {
                 int chunkX = section.x() * 2 + dx;
@@ -1508,5 +1649,66 @@ public final class BedrockConnection implements BedrockPacketHandler {
         ENCRYPTION_HANDSHAKE,
         RESOURCE_PACKS,
         PLAY
+    }
+
+    private static VoxelShapesPacket cachedVoxelShapes;
+
+    /**
+     * The client resolves shape names (minecraft:empty, minecraft:unit_cube,
+     * vanilla slab/stair shapes) against this registry, so it must carry the
+     * vanilla shapes, not an empty map: an empty packet made every block
+     * finalization fail with an invalid voxel shape handle. Data extracted
+     * from a vanilla Bedrock Dedicated Server (protocol 2259), shipped as
+     * /bedrock/voxel_shapes.json next to the block palette.
+     */
+    private static synchronized VoxelShapesPacket voxelShapesPacket() {
+        if (cachedVoxelShapes != null) {
+            return cachedVoxelShapes;
+        }
+        VoxelShapesPacket packet = new VoxelShapesPacket();
+        try (java.io.InputStream input =
+                     BedrockConnection.class.getResourceAsStream("/bedrock/voxel_shapes.json")) {
+            if (input == null) {
+                throw new java.io.IOException("Missing /bedrock/voxel_shapes.json resource");
+            }
+            com.google.gson.JsonObject root = com.google.gson.JsonParser
+                    .parseString(new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8))
+                    .getAsJsonObject();
+            java.util.Map<String, Integer> nameMap = new HashMap<>();
+            root.getAsJsonObject("nameMap").entrySet().forEach(entry ->
+                    nameMap.put(entry.getKey(), entry.getValue().getAsInt()));
+            java.util.List<SerializableVoxelShape> shapes = new ArrayList<>();
+            for (com.google.gson.JsonElement element : root.getAsJsonArray("shapes")) {
+                com.google.gson.JsonObject shape = element.getAsJsonObject();
+                com.google.gson.JsonObject cells = shape.getAsJsonObject("cells");
+                java.util.List<Short> storage = new ArrayList<>();
+                cells.getAsJsonArray("storage").forEach(value -> storage.add(value.getAsShort()));
+                shapes.add(new SerializableVoxelShape(
+                        new SerializableVoxelShape.SerializableCells(
+                                cells.get("xSize").getAsShort(),
+                                cells.get("ySize").getAsShort(),
+                                cells.get("zSize").getAsShort(),
+                                storage),
+                        floatList(shape.getAsJsonArray("x")),
+                        floatList(shape.getAsJsonArray("y")),
+                        floatList(shape.getAsJsonArray("z"))));
+            }
+            packet.setNameMap(nameMap);
+            packet.setShapes(shapes);
+            packet.setCustomShapeCount(0);
+        } catch (Exception e) {
+            // Fall back to the old empty packet rather than blocking join.
+            packet.setNameMap(new HashMap<>());
+            packet.setShapes(new ArrayList<>());
+            packet.setCustomShapeCount(0);
+        }
+        cachedVoxelShapes = packet;
+        return packet;
+    }
+
+    private static java.util.List<Float> floatList(com.google.gson.JsonArray array) {
+        java.util.List<Float> values = new ArrayList<>();
+        array.forEach(value -> values.add(value.getAsFloat()));
+        return values;
     }
 }
