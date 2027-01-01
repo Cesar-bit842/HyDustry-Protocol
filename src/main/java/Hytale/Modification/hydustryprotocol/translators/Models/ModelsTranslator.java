@@ -844,18 +844,16 @@ public final class ModelsTranslator {
         if (rotations == null || rotations.isEmpty()) {
             geometry.add("bones", builder.bones);
         } else {
-            // One geometry per block, one subshape bone group per
-            // rotation: subshape_rot_N wraps a copy of the model bones
-            // rotated exactly for that index. Permutations toggle
-            // bone_visibility, so the client registers one shape for
-            // the block instead of one per _rN variant.
-            JsonArray allBones = new JsonArray();
+            // One geometry file per rotation, selected by permutation
+            // in BedrockBlockRegistry. bone_visibility could not hide
+            // child-bone cubes, so each file carries only its variant.
             java.util.Set<Integer> allRotations = new java.util.TreeSet<>(rotations);
             allRotations.add(0);
             for (int rotation : allRotations) {
                 int yaw = rotation & 3;
                 int pitch = (rotation >> 2) & 3;
                 int roll = (rotation >> 4) & 3;
+                JsonArray allBones = new JsonArray();
                 JsonObject rootBone = new JsonObject();
                 rootBone.addProperty("name", "subshape_rot_" + rotation);
                 rootBone.add("pivot", vectorArray(0, 8, 0));
@@ -869,8 +867,25 @@ public final class ModelsTranslator {
                     bone.addProperty("parent", "subshape_rot_" + rotation);
                     allBones.add(bone);
                 }
+                if (rotation == 0) {
+                    geometry.add("bones", allBones);
+                } else {
+                    JsonObject variantDescription = JsonParser
+                            .parseString(GSON.toJson(description)).getAsJsonObject();
+                    variantDescription.addProperty("identifier", identifier + "_r" + rotation);
+                    JsonObject variant = new JsonObject();
+                    variant.add("description", variantDescription);
+                    variant.add("bones", allBones);
+                    JsonArray variantGeometries = new JsonArray();
+                    variantGeometries.add(variant);
+                    JsonObject variantRoot = new JsonObject();
+                    variantRoot.addProperty("format_version", "1.21.0");
+                    variantRoot.add("minecraft:geometry", variantGeometries);
+                    Path variantOutput = outputDirectory.resolve(
+                            identifier.substring("geometry.".length()) + "_r" + rotation + ".geo.json");
+                    Files.writeString(variantOutput, GSON.toJson(variantRoot));
+                }
             }
-            geometry.add("bones", allBones);
         }
         JsonArray geometries = new JsonArray();
         geometries.add(geometry);

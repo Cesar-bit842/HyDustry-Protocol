@@ -429,12 +429,11 @@ public final class BedrockBlockRegistry implements DefinitionRegistry<BlockDefin
         if (!entry.rotatable() || entry.rotations().isEmpty()) {
             return false;
         }
-        Set<String> bones = geometryBones.get(entry.geometry());
-        if (bones == null || !bones.contains("subshape_rot_0")) {
+        if (!geometryBones.containsKey(entry.geometry())) {
             return false;
         }
         for (int rotation : entry.rotations()) {
-            if (!bones.contains("subshape_rot_" + rotation)) {
+            if (rotation != 0 && !geometryBones.containsKey(entry.geometry() + "_r" + rotation)) {
                 return false;
             }
         }
@@ -596,18 +595,6 @@ public final class BedrockBlockRegistry implements DefinitionRegistry<BlockDefin
      * the base geometry component. Grouped geometries carry at most 64
      * roots, which is also the bone_visibility entry limit.
      */
-    // Network form of a bone_visibility entry: not a bare string (that is
-    // the behavior-pack JSON form). On the wire each bone maps to a
-    // compound {expression, version}, version being the Molang dialect
-    // (9 = query.block_state is the real name). Bare strings are ignored
-    // by the client, leaving every bone at its default: visible.
-    private static NbtMap visibilityExpression(String expression) {
-        return NbtMap.builder()
-                .putString("expression", expression)
-                .putShort("version", (short) 9)
-                .build();
-    }
-
     private static NbtMap rotationVisibility(BlockEntry entry, Map<String, Set<String>> geometryBones) {
         NbtMapBuilder visibility = NbtMap.builder();
         for (String bone : geometryBones.getOrDefault(entry.geometry(), Set.of())) {
@@ -618,29 +605,14 @@ public final class BedrockBlockRegistry implements DefinitionRegistry<BlockDefin
                 int yaw = rotation & 3;
                 int pitch = (rotation >> 2) & 3;
                 int roll = (rotation >> 4) & 3;
-                visibility.putCompound(bone, visibilityExpression(
+                visibility.putString(bone,
                         "query.block_state('hydustryprotocol:yaw') == " + yaw
                                 + " && query.block_state('hydustryprotocol:pitch') == " + pitch
                                 + " && query.block_state('hydustryprotocol:roll') == " + roll
-                                ));
+                                );
             }
         }
         return visibility.build();
-    }
-
-
-    private static NbtMap offVisibility(BlockEntry entry, int visible) {
-        NbtMapBuilder visibility = NbtMap.builder();
-        java.util.Set<Integer> all = new java.util.TreeSet<>(entry.rotations());
-        all.add(0);
-        for (int other : all) {
-            visibility.putCompound("subshape_rot_" + other, visibilityExpression("0")); // DIAGNOSTIC: all roots off
-        }
-        return NbtMap.builder()
-                .putString("identifier", entry.geometry())
-                .putString("culling_shape", "minecraft:empty")
-                .putCompound("bone_visibility", visibility.build())
-                .build();
     }
 
     private static BlockPropertyData createBlockProperty(BlockEntry entry, int blockId, Map<String, Set<String>> geometryBones) {
@@ -655,19 +627,9 @@ public final class BedrockBlockRegistry implements DefinitionRegistry<BlockDefin
         if (entry.geometry().equals("minecraft:geometry.full_block")) {
             geometry = NbtMap.builder().putString("identifier", entry.geometry()).build();
         } else if (hasSubshapeGeometry(entry, geometryBones)) {
-            // All bones are visible by default: only turn OFF the
-            // rotation roots we do not need, never turn the needed
-            // one on.
-            NbtMapBuilder visibility = NbtMap.builder();
-            java.util.Set<Integer> allBase = new java.util.TreeSet<>(entry.rotations());
-            allBase.add(0);
-            for (int other : allBase) {
-                visibility.putCompound("subshape_rot_" + other, visibilityExpression("0")); // DIAGNOSTIC: all roots off
-            }
             geometry = NbtMap.builder()
                     .putString("identifier", entry.geometry())
                     .putString("culling_shape", "minecraft:empty")
-                    .putCompound("bone_visibility", visibility.build())
                     .build();
         } else {
             geometry = NbtMap.builder()
@@ -830,7 +792,10 @@ public final class BedrockBlockRegistry implements DefinitionRegistry<BlockDefin
                                         + " && query.block_state('hydustryprotocol:pitch') == " + pitch
                                         + " && query.block_state('hydustryprotocol:roll') == " + roll)
                         .putCompound("components", NbtMap.builder()
-                                .putCompound("minecraft:geometry", offVisibility(entry, rotation))
+                                .putCompound("minecraft:geometry", NbtMap.builder()
+                                        .putString("identifier", entry.geometry() + "_r" + rotation)
+                                        .putString("culling_shape", "minecraft:empty")
+                                        .build())
                                 .build())
                         .build());
             }
