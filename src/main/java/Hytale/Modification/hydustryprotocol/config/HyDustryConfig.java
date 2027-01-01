@@ -24,6 +24,9 @@ public final class HyDustryConfig {
             .append(new KeyedCodec<>("AllowOfflineBedrock", Codec.BOOLEAN),
                     (config, value) -> config.allowOfflineBedrock = value,
                     config -> config.allowOfflineBedrock).add()
+            .append(new KeyedCodec<>("ValidateMcpackFiles", Codec.BOOLEAN),
+                    (config, value) -> config.validateMcpackFiles = value,
+                    config -> config.validateMcpackFiles).add()
             .build();
 
     private int bedrockPort = 19132;
@@ -32,6 +35,7 @@ public final class HyDustryConfig {
     private String serverName = "HyDustryProtocol Server";
     private String serverInfo = "Hytale Bedrock Bridge";
     private boolean allowOfflineBedrock;
+    private boolean validateMcpackFiles = true;
 
     public HyDustryConfig() {
     }
@@ -58,5 +62,9 @@ public final class HyDustryConfig {
 
     public boolean isAllowOfflineBedrock() {
         return allowOfflineBedrock;
+    }
+
+    public boolean isValidateMcpackFiles() {
+        return validateMcpackFiles;
     }
 }

@@ -47,13 +47,7 @@ final class HytaleBlockSectionDecoder {
         for (int i = 0; i < rotations.length; i++) {
             rotations[i] &= 63;
         }
-        // The rotation palette values run one cell behind the block
-        // palette: the rotation stored at index i-1 belongs to the block
-        // at index i (a stair took its +x neighbour's rotation until this
-        // shift). Shift once here so every reader sees aligned data.
-        int[] alignedRotations = new int[BLOCK_COUNT];
-        System.arraycopy(rotations, 0, alignedRotations, 1, BLOCK_COUNT - 1);
-        return new DecodedSection(blocks.values(), alignedRotations);
+        return new DecodedSection(blocks.values(), rotations);
     }
 
     private static PaletteResult readPalette(ByteBuffer input, boolean readValues) throws IOException {
@@ -121,7 +115,7 @@ final class HytaleBlockSectionDecoder {
             int internalId;
             if (bitsPerIndex == 4) {
                 int packed = Byte.toUnsignedInt(input.get(input.position() + (index >>> 1)));
-                internalId = (index & 1) == 0 ? packed & 0x0f : packed >>> 4;
+                internalId = (index & 1) == 0 ? packed >>> 4 : packed & 0x0f;
             } else if (bitsPerIndex == 8) {
                 internalId = Byte.toUnsignedInt(input.get(input.position() + index));
             } else {

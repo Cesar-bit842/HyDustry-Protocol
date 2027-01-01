@@ -69,9 +69,15 @@ public final class BedrockGateway {
         try {
             BedrockCodec codec = loadBedrockCodec();
             LOGGER.atInfo().log("Loading Bedrock resource packs from " + resourcePacksDirectory);
-            resourcePacks = BedrockResourcePacks.load(resourcePacksDirectory);
+            if (!config.isValidateMcpackFiles()) {
+                LOGGER.atWarning().log(
+                        "ValidateMcpackFiles is disabled; cached SHA-256 values are trusted when pack size and "
+                                + "timestamp match"
+                );
+            }
+            resourcePacks = BedrockResourcePacks.load(resourcePacksDirectory, config.isValidateMcpackFiles());
             LOGGER.atInfo().log("Loaded " + resourcePacks.size() + " Bedrock resource pack(s)");
-            blockRegistry = BedrockBlockRegistry.load(resourcePacksDirectory);
+            blockRegistry = BedrockBlockRegistry.load(resourcePacksDirectory, config.isValidateMcpackFiles());
             LOGGER.atInfo().log(
                     "Using Bedrock " + codec.getMinecraftVersion()
                             + " protocol " + codec.getProtocolVersion()

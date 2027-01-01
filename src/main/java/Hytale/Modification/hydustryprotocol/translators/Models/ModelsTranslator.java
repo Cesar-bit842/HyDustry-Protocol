@@ -182,6 +182,13 @@ public final class ModelsTranslator {
         return variants;
     }
 
+    static double[] preRotationEulerDegrees(int rotation) {
+        int yaw = rotation & 3;
+        int pitch = (rotation >> 2) & 3;
+        int roll = (rotation >> 4) & 3;
+        return new double[]{-pitch * 90.0, -yaw * 90.0, roll * 90.0};
+    }
+
     private static String stringValue(JsonObject object, String field) {
         JsonElement element = object.get(field);
         return element != null && element.isJsonPrimitive()
@@ -211,9 +218,6 @@ public final class ModelsTranslator {
             java.util.Set<Integer> rotations
     ) throws IOException {
         for (int rotation : rotations) {
-            int yaw = rotation & 3;
-            int pitch = (rotation >> 2) & 3;
-            int roll = (rotation >> 4) & 3;
             JsonArray bones = JsonParser.parseString(GSON.toJson(builder.bones)).getAsJsonArray();
             for (JsonElement boneElement : bones) {
                 boneElement.getAsJsonObject().addProperty("parent", "hydustry_rotation_root");
@@ -225,7 +229,9 @@ public final class ModelsTranslator {
             // the client discards the geometry (invalid voxel shape
             // handle, culling defaults to minecraft:empty).
             rootBone.add("pivot", vectorArray(0, 8, 0));
-            rootBone.add("rotation", vectorArray(pitch * 90.0, -yaw * 90.0, -roll * 90.0));
+            double[] rotationDegrees = preRotationEulerDegrees(rotation);
+            rootBone.add("rotation",
+                    vectorArray(rotationDegrees[0], rotationDegrees[1], rotationDegrees[2]));
             JsonArray allBones = new JsonArray();
             allBones.add(rootBone);
             allBones.addAll(bones);
@@ -850,14 +856,13 @@ public final class ModelsTranslator {
             java.util.Set<Integer> allRotations = new java.util.TreeSet<>(rotations);
             allRotations.add(0);
             for (int rotation : allRotations) {
-                int yaw = rotation & 3;
-                int pitch = (rotation >> 2) & 3;
-                int roll = (rotation >> 4) & 3;
                 JsonArray allBones = new JsonArray();
                 JsonObject rootBone = new JsonObject();
                 rootBone.addProperty("name", "subshape_rot_" + rotation);
                 rootBone.add("pivot", vectorArray(0, 8, 0));
-                rootBone.add("rotation", vectorArray(pitch * 90.0, -yaw * 90.0, -roll * 90.0));
+                double[] rotationDegrees = preRotationEulerDegrees(rotation);
+                rootBone.add("rotation",
+                        vectorArray(rotationDegrees[0], rotationDegrees[1], rotationDegrees[2]));
                 allBones.add(rootBone);
                 JsonArray bones = JsonParser.parseString(GSON.toJson(builder.bones)).getAsJsonArray();
                 for (JsonElement boneElement : bones) {

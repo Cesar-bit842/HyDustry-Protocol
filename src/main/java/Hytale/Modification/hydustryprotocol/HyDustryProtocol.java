@@ -116,11 +116,25 @@ public class HyDustryProtocol extends JavaPlugin {
     protected void start() {
         LOGGER.atInfo().log("Starting HyDustryProtocol");
 
+        HyDustryConfig currentConfig = config.get();
         BlocksTranslator.initialize(resourcePacksDirectory, LOGGER);
 
         LOGGER.atInfo().log("Bedrock resource pack directory: " + resourcePacksDirectory);
-        bedrockGateway = new BedrockGateway(config.get(), resourcePacksDirectory);
+        bedrockGateway = new BedrockGateway(currentConfig, resourcePacksDirectory);
         bedrockGateway.start();
+        if (currentConfig.isValidateMcpackFiles()) {
+            try {
+                BlocksTranslator.removeLoosePackDirectories(resourcePacksDirectory);
+                LOGGER.atInfo().log("Removed unpacked Hytale Items and Hytale Blocks pack directories");
+            } catch (IOException e) {
+                LOGGER.atSevere().log("Failed to remove unpacked Bedrock resource pack directories: " + e.getMessage());
+                throw new IllegalStateException("Failed to remove unpacked Bedrock resource pack directories", e);
+            }
+        } else {
+            LOGGER.atInfo().log(
+                    "ValidateMcpackFiles is disabled; keeping unpacked pack directories for faster future startups"
+            );
+        }
     }
 
     @Override

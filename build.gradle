@@ -60,12 +60,18 @@ dependencies {
     embeddedLibs 'dev.opencollab:libdatachannel-java-arch-detect:0.24.6.0-20261211.180842-17'
     embeddedLibs 'org.bouncycastle:bcpkix-jdk18on:1.85'
     embeddedLibs 'org.bouncycastle:bcprov-jdk18on:1.85.2'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.12.2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.12.2'
 }
 
 repositories {
     mavenCentral()
     maven { url = uri('https://repo.opencollab.dev/maven-releases/') }
     maven { url = uri('https://repo.opencollab.dev/maven-snapshots/') }
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
 }
 
 tasks.named('jar') {

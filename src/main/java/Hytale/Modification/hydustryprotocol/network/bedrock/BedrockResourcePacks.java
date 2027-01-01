@@ -18,13 +18,16 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
@@ -44,18 +47,27 @@ public final class BedrockResourcePacks {
     }
 
     public static BedrockResourcePacks load(Path directory) {
+        return load(directory, true);
+    }
+
+    public static BedrockResourcePacks load(Path directory, boolean validatePackFiles) {
         try (var files = Files.list(directory)) {
             List<Pack> packs = new ArrayList<>();
             Set<UUID> packIds = new HashSet<>();
+            Properties cachedHashes = validatePackFiles ? new Properties() : readHashCache(directory);
+            Properties updatedHashes = new Properties();
             for (Path file : files.filter(Files::isRegularFile)
                     .filter(path -> path.getFileName().toString().toLowerCase().endsWith(".mcpack"))
                     .sorted()
                     .toList()) {
-                Pack pack = loadPack(file);
+                Pack pack = loadPack(file, validatePackFiles, cachedHashes, updatedHashes);
                 if (!packIds.add(pack.id())) {
                     throw new IOException("Resource packs must have unique header UUIDs: " + file);
                 }
                 packs.add(pack);
+            }
+            if (!updatedHashes.isEmpty()) {
+                writeHashCache(directory, updatedHashes);
             }
             return new BedrockResourcePacks(packs);
         } catch (IOException e) {
@@ -179,7 +191,12 @@ public final class BedrockResourcePacks {
         }
     }
 
-    private static Pack loadPack(Path file) throws IOException {
+    private static Pack loadPack(
+            Path file,
+            boolean validatePackFiles,
+            Properties cachedHashes,
+            Properties updatedHashes
+    ) throws IOException {
         JsonObject manifest;
         try (ZipFile zip = new ZipFile(file.toFile())) {
             ZipEntry entry = zip.getEntry("manifest.json");
@@ -226,7 +243,74 @@ public final class BedrockResourcePacks {
         if (size == 0) {
             throw new IOException("Resource pack file is empty: " + file);
         }
-        return new Pack(id, version, readType(manifest, file), file, size, sha256(file));
+        long modified = Files.getLastModifiedTime(file).toMillis();
+        String cacheKey = file.getFileName().toString();
+        byte[] digest = cachedDigest(cachedHashes.getProperty(cacheKey), size, modified, validatePackFiles);
+        if (digest == null) {
+            digest = sha256(file);
+        }
+        updatedHashes.setProperty(cacheKey, size + "|" + modified + "|" + HexFormat.of().formatHex(digest));
+        return new Pack(id, version, readType(manifest, file), file, size, digest);
+    }
+
+    private static byte[] cachedDigest(String value, long size, long modified, boolean validatePackFiles) {
+        if (validatePackFiles || value == null) {
+            return null;
+        }
+        String[] parts = value.split("\\|", -1);
+        if (parts.length != 3 || !parts[0].equals(Long.toString(size))
+                || !parts[1].equals(Long.toString(modified)) || !parts[2].matches("[0-9a-f]{64}")) {
+            return null;
+        }
+        return HexFormat.of().parseHex(parts[2]);
+    }
+
+    private static Properties readHashCache(Path directory) throws IOException {
+        Properties cache = new Properties();
+        Path cacheFile = directory.resolve(".hydustryprotocol-mcpack-hashes.properties");
+        if (Files.exists(cacheFile)) {
+            if (!Files.isRegularFile(cacheFile)) {
+                throw new IOException("Bedrock resource pack hash cache is not a file: " + cacheFile);
+            }
+            try (InputStream input = Files.newInputStream(cacheFile)) {
+                try {
+                    cache.load(input);
+                } catch (IllegalArgumentException e) {
+                    throw new IOException("Bedrock resource pack hash cache is invalid: " + cacheFile, e);
+                }
+            }
+        }
+        return cache;
+    }
+
+    private static void writeHashCache(Path directory, Properties hashes) throws IOException {
+        Path temporaryFile = Files.createTempFile(directory, ".hydustryprotocol-mcpack-hashes-", ".tmp");
+        IOException failure = null;
+        try {
+            try (var output = Files.newOutputStream(temporaryFile)) {
+                hashes.store(output, "Bedrock resource pack SHA-256 cache");
+            }
+            try {
+                Files.move(temporaryFile, directory.resolve(".hydustryprotocol-mcpack-hashes.properties"),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(temporaryFile, directory.resolve(".hydustryprotocol-mcpack-hashes.properties"),
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            failure = e;
+            throw e;
+        } finally {
+            try {
+                Files.deleteIfExists(temporaryFile);
+            } catch (IOException cleanupFailure) {
+                if (failure != null) {
+                    failure.addSuppressed(cleanupFailure);
+                } else {
+                    throw cleanupFailure;
+                }
+            }
+        }
     }
 
     private static ResourcePackType readType(JsonObject manifest, Path file) throws IOException {

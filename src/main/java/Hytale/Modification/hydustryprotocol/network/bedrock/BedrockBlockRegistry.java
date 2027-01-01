@@ -59,6 +59,11 @@ public final class BedrockBlockRegistry implements DefinitionRegistry<BlockDefin
     }
 
     public static BedrockBlockRegistry load(Path resourcePacksDirectory) throws IOException {
+        return load(resourcePacksDirectory, true);
+    }
+
+    public static BedrockBlockRegistry load(Path resourcePacksDirectory, boolean validatePackFiles)
+            throws IOException {
         Path metadata = resourcePacksDirectory.resolve(Path.of("Hytale Blocks", REGISTRY_FILE));
         if (!Files.isRegularFile(metadata)) {
             throw new IOException("Generated Hytale block registry is missing: " + metadata);
@@ -80,7 +85,15 @@ public final class BedrockBlockRegistry implements DefinitionRegistry<BlockDefin
         }
 
         List<BlockEntry> entries = readEntries(blocks, metadata);
-        Map<String, Set<String>> geometryBones = validatePackAssets(resourcePacksDirectory, entries);
+        Map<String, Set<String>> geometryBones;
+        if (validatePackFiles) {
+            geometryBones = validatePackAssets(resourcePacksDirectory, entries);
+        } else {
+            geometryBones = trustedPackAssets(entries);
+            LOGGER.atWarning().log(
+                    "ValidateMcpackFiles is disabled; trusting generated pack metadata without checking its assets"
+            );
+        }
 
         // Hashed block network IDs: a block is identified by the FNV-1a 32
         // hash of its {name, states} NBT instead of by its index in a palette
@@ -161,6 +174,19 @@ public final class BedrockBlockRegistry implements DefinitionRegistry<BlockDefin
             sampled++;
         }
         return new BedrockBlockRegistry(definitions, properties, air);
+    }
+
+    private static Map<String, Set<String>> trustedPackAssets(List<BlockEntry> entries) {
+        Map<String, Set<String>> geometryBones = new HashMap<>();
+        for (BlockEntry entry : entries) {
+            geometryBones.put(entry.geometry(), Set.of("subshape_rot_0"));
+            for (int rotation : entry.rotations()) {
+                if (rotation != 0) {
+                    geometryBones.put(entry.geometry() + "_r" + rotation, Set.of("subshape_rot_0"));
+                }
+            }
+        }
+        return geometryBones;
     }
 
     public BlockDefinition get(int hytaleBlockId) {
